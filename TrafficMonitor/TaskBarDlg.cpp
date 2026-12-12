@@ -21,11 +21,10 @@
 
 namespace
 {
-    constexpr BYTE HOVER_TEXT_ALPHA = 64;   //鼠标停留时文字的不透明度（约25%）
-    constexpr BYTE HOVER_WINDOW_ALPHA = 70; //鼠标停留时整窗的不透明度（约27%），让下方任务栏图标透出
+    constexpr BYTE HOVER_TEXT_ALPHA = 128;      //鼠标停留时文字的不透明度（约50%）
     constexpr UINT HOVER_TIMER_INTERVAL = 50;
 
-    //GDI路径的DrawWindowText不支持alpha，直接把文字颜色向背景色混合
+    //GDI路径的DrawWindowText不支持alpha，把文字颜色向背景色混合模拟淡出
     COLORREF FadeTextColorForGdi(COLORREF text_color, COLORREF back_color, BYTE alpha)
     {
         if (alpha >= 255)
@@ -45,62 +44,13 @@ namespace
 
 IMPLEMENT_DYNAMIC(CTaskBarDlg, CDialogEx)
 
-std::vector<CTaskBarDlg*>& CTaskBarDlg::Instances()
-{
-    static std::vector<CTaskBarDlg*> instances;
-    return instances;
-}
-
-LRESULT CALLBACK CTaskBarDlg::MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam)
-{
-    if (nCode >= 0 && (wParam == WM_RBUTTONDOWN || wParam == WM_RBUTTONUP))
-    {
-        const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-        CPoint point = mouse->pt;
-        for (CTaskBarDlg* dialog : Instances())
-        {
-            if (dialog == nullptr || dialog->m_menu_popuped)
-                continue;
-            HWND hwnd = dialog->GetSafeHwnd();
-            if (!::IsWindow(hwnd) || !::IsWindowVisible(hwnd))
-                continue;
-            CRect rect;
-            dialog->GetWindowRect(&rect);
-            if (!rect.PtInRect(point))
-                continue;
-            if (wParam == WM_RBUTTONDOWN)
-            {
-                dialog->ScreenToClient(&point);
-                dialog->PostMessage(WM_RBUTTONUP, 0, MAKELPARAM(point.x, point.y));
-            }
-            return 1;
-        }
-    }
-    return CallNextHookEx(nullptr, nCode, wParam, lParam);
-}
-
 CTaskBarDlg::CTaskBarDlg(CWnd* pParent /*=NULL*/)
     : CDialogEx(IDD_TASK_BAR_DIALOG, pParent)
 {
-    Instances().push_back(this);
 }
 
 CTaskBarDlg::~CTaskBarDlg()
 {
-    if (m_mouse_hook != nullptr)
-    {
-        ::UnhookWindowsHookEx(m_mouse_hook);
-        m_mouse_hook = nullptr;
-    }
-    auto& instances = Instances();
-    for (auto iter = instances.begin(); iter != instances.end(); ++iter)
-    {
-        if (*iter == this)
-        {
-            instances.erase(iter);
-            break;
-        }
-    }
     for (auto iter = m_map_history_data.begin(); iter != m_map_history_data.end(); ++iter)
     {
         iter->second.clear();
@@ -1084,8 +1034,7 @@ BOOL CTaskBarDlg::OnInitDialog()
     // 根据任务栏窗口的设置禁用必要的渲染选项，仅透明且支持D2D渲染时才会使用D2D渲染
     DisableRenderFeatureIfNecessary(m_supported_render_enums);
     //设置隐藏任务栏图标
-    ModifyStyleEx(0, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT);
-    m_mouse_hook = ::SetWindowsHookEx(WH_MOUSE_LL, &CTaskBarDlg::MouseHookProc, AfxGetInstanceHandle(), 0);
+    ModifyStyleEx(0, WS_EX_TOOLWINDOW);
 
     m_pDC = GetDC();
 
@@ -1259,6 +1208,13 @@ BOOL CTaskBarDlg::PreTranslateMessage(MSG* pMsg)
     //屏蔽按回车键和ESC键退出
     if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_ESCAPE) return TRUE;
     if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_RETURN) return TRUE;
+
+    if (theApp.m_taskbar_data.show_tool_tip && !m_menu_popuped && IsWindow(m_tool_tips.GetSafeHwnd()) && (pMsg->message == WM_LBUTTONDOWN ||
+        pMsg->message == WM_LBUTTONUP ||
+        pMsg->message == WM_MOUSEMOVE))
+    {
+        m_tool_tips.RelayEvent(pMsg);
+    }
 
     if (pMsg->message == WM_KEYDOWN)
     {
@@ -1527,7 +1483,7 @@ void CTaskBarDlg::OnClose()
 
 void CTaskBarDlg::UpdateHoverState()
 {
-    if (!IsWindow(GetSafeHwnd()) || !IsWindowVisible())
+    if (!::IsWindow(GetSafeHwnd()) || !IsWindowVisible())
         return;
 
     CPoint point;
@@ -1538,23 +1494,46 @@ void CTaskBarDlg::UpdateHoverState()
     GetWindowRect(&window_rect);
     bool hovering = (window_rect.PtInRect(point) != FALSE);
 
+    //找出最右一列的左边界（客户区坐标），作为穿透区与交互区的分界
+    int interactive_left = m_window_width;
+    int max_right = 0;
+    bool has_rect = false;
+    for (const auto& item : m_item_rects)
+    {
+        const CRect& rect = item.second;
+        if (rect.IsRectEmpty())
+            continue;
+        if (!has_rect || rect.right > max_right)
+        {
+            max_right = rect.right;
+            interactive_left = rect.left;
+            has_rect = true;
+        }
+        else if (rect.right == max_right && rect.left < interactive_left)
+        {
+            interactive_left = rect.left;
+        }
+    }
+
+    CPoint client_point = point;
+    ScreenToClient(&client_point);
+    bool in_interactive = (has_rect && client_point.x >= interactive_left);
+
+    //鼠标在窗口内、不在右侧交互区、且没有菜单弹出时，让鼠标消息穿透到下方任务栏图标
+    bool passthrough = hovering && !in_interactive && !m_menu_popuped;
+    bool is_transparent = (GetExStyle() & WS_EX_TRANSPARENT) != 0;
+    if (passthrough != is_transparent)
+    {
+        if (passthrough)
+            ModifyStyleEx(0, WS_EX_TRANSPARENT);
+        else
+            ModifyStyleEx(WS_EX_TRANSPARENT, 0);
+    }
+
+    //悬停状态改变时重绘，让文字按新的alpha绘制；窗口透明配置始终不动
     if (hovering != m_mouse_hovering)
     {
         m_mouse_hovering = hovering;
-
-        //悬停时让整窗半透明，露出下方被覆盖的任务栏图标；移开时还原原有透明配置
-        HWND hwnd = GetSafeHwnd();
-        if (hovering)
-        {
-            ::SetLayeredWindowAttributes(hwnd, 0, HOVER_WINDOW_ALPHA, LWA_ALPHA);
-        }
-        else
-        {
-            //重新套用透明色设置（含色键抠像或D2D的alpha），避免残留整窗alpha
-            ::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            ApplyWindowTransparentColor();
-        }
-
         Invalidate(FALSE);
     }
 }

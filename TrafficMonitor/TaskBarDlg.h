@@ -15,7 +15,7 @@
 #define WM_TASKBAR_MENU_POPED_UP (WM_USER + 1004)		//定义任务栏窗口右键菜单弹出时发出的消息
 //#define TASKBAR_GRAPH_MAX_LEN 600						//历史数据存储最大长度
 #define TASKBAR_GRAPH_STEP 5							//几秒钟画一条线
-#define TASKBAR_HOVER_TIMER 1243						//检测鼠标是否停留在任务栏窗口上的定时器
+#define TASKBAR_HOVER_TIMER 1243						//检测鼠标位置以切换穿透/交互区的定时器
 
 class CTaskBarDlg : public CDialogEx
 {
@@ -150,11 +150,7 @@ protected:
     bool m_menu_popuped{ false };               //指示当前是否有菜单处于弹出状态
     bool m_is_secondary_display{ false };       //是否显示在副显示器中
     bool m_is_width_changed{ false };
-    bool m_mouse_hovering{ false };                     //鼠标是否停留在任务栏窗口上
-    HHOOK m_mouse_hook{};                               //拦截任务栏窗口区域内的右键
-
-    static std::vector<CTaskBarDlg*>& Instances();
-    static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam);
+    bool m_mouse_hovering{ false };             //鼠标是否停留在任务栏窗口上
 
     UINT m_taskbar_dpi{};//TaskBarDlg自身专用dpi
 
@@ -191,7 +187,7 @@ protected:
     void DrawPluginItem(IDrawCommon& drawer, IPluginItem* item, CRect rect, int label_width, bool vertical = false);
 
     void MoveWindow(CRect rect);
-    void UpdateHoverState();                            //检测鼠标是否停留在任务栏窗口上
+    void UpdateHoverState();                    //根据鼠标所在区域切换鼠标穿透与半透明
 
 public:
     static void DisableRenderFeatureIfNecessary(CSupportedRenderEnums& ref_supported_render_enums);
