@@ -19,17 +19,88 @@
 #include "DXProgrammableCapture.h"
 #endif
 
+namespace
+{
+    constexpr BYTE HOVER_TEXT_ALPHA = 64;   //鼠标停留时文字的不透明度（约25%）
+    constexpr BYTE HOVER_WINDOW_ALPHA = 70; //鼠标停留时整窗的不透明度（约27%），让下方任务栏图标透出
+    constexpr UINT HOVER_TIMER_INTERVAL = 50;
+
+    //GDI路径的DrawWindowText不支持alpha，直接把文字颜色向背景色混合
+    COLORREF FadeTextColorForGdi(COLORREF text_color, COLORREF back_color, BYTE alpha)
+    {
+        if (alpha >= 255)
+            return text_color;
+        auto mix = [alpha](int foreground, int background)
+        {
+            return (foreground * alpha + background * (255 - alpha)) / 255;
+        };
+        return RGB(
+            mix(GetRValue(text_color), GetRValue(back_color)),
+            mix(GetGValue(text_color), GetGValue(back_color)),
+            mix(GetBValue(text_color), GetBValue(back_color)));
+    }
+}
+
 // CTaskBarDlg 对话框
 
 IMPLEMENT_DYNAMIC(CTaskBarDlg, CDialogEx)
 
+std::vector<CTaskBarDlg*>& CTaskBarDlg::Instances()
+{
+    static std::vector<CTaskBarDlg*> instances;
+    return instances;
+}
+
+LRESULT CALLBACK CTaskBarDlg::MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode >= 0 && (wParam == WM_RBUTTONDOWN || wParam == WM_RBUTTONUP))
+    {
+        const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        CPoint point = mouse->pt;
+        for (CTaskBarDlg* dialog : Instances())
+        {
+            if (dialog == nullptr || dialog->m_menu_popuped)
+                continue;
+            HWND hwnd = dialog->GetSafeHwnd();
+            if (!::IsWindow(hwnd) || !::IsWindowVisible(hwnd))
+                continue;
+            CRect rect;
+            dialog->GetWindowRect(&rect);
+            if (!rect.PtInRect(point))
+                continue;
+            if (wParam == WM_RBUTTONDOWN)
+            {
+                dialog->ScreenToClient(&point);
+                dialog->PostMessage(WM_RBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+            }
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
 CTaskBarDlg::CTaskBarDlg(CWnd* pParent /*=NULL*/)
     : CDialogEx(IDD_TASK_BAR_DIALOG, pParent)
 {
+    Instances().push_back(this);
 }
 
 CTaskBarDlg::~CTaskBarDlg()
 {
+    if (m_mouse_hook != nullptr)
+    {
+        ::UnhookWindowsHookEx(m_mouse_hook);
+        m_mouse_hook = nullptr;
+    }
+    auto& instances = Instances();
+    for (auto iter = instances.begin(); iter != instances.end(); ++iter)
+    {
+        if (*iter == this)
+        {
+            instances.erase(iter);
+            break;
+        }
+    }
     for (auto iter = m_map_history_data.begin(); iter != m_map_history_data.end(); ++iter)
     {
         iter->second.clear();
@@ -297,11 +368,16 @@ void CTaskBarDlg::DrawDisplayItem(IDrawCommon& drawer, DisplayItem type, CRect r
         }
     }
 
+    BYTE text_alpha = m_mouse_hovering ? HOVER_TEXT_ALPHA : 255;
+    bool use_d2d = m_supported_render_enums.IsD2D1Enabled() || m_supported_render_enums.IsD2D1WithDCompositionEnabled();
+    COLORREF effective_label_color = use_d2d ? label_color : FadeTextColorForGdi(label_color, theApp.m_taskbar_data.back_color, text_alpha);
+    COLORREF effective_text_color = use_d2d ? text_color : FadeTextColorForGdi(text_color, theApp.m_taskbar_data.back_color, text_alpha);
+
     //绘制标签
     if (label_width > 0)
     {
         wstring str_label = theApp.m_taskbar_data.disp_str.GetConst(type);
-        drawer.DrawWindowText(rect_label, str_label.c_str(), label_color, (vertical ? IDrawCommon::Alignment::CENTER : IDrawCommon::Alignment::LEFT));
+        drawer.DrawWindowText(rect_label, str_label.c_str(), effective_label_color, (vertical ? IDrawCommon::Alignment::CENTER : IDrawCommon::Alignment::LEFT), false, false, text_alpha);
     }
 
     //绘制数值
@@ -309,7 +385,7 @@ void CTaskBarDlg::DrawDisplayItem(IDrawCommon& drawer, DisplayItem type, CRect r
     if (vertical)
         value_alignment = IDrawCommon::Alignment::CENTER;
     CString str_value = CommonDisplayItem(type).GetItemValueText(false);
-    drawer.DrawWindowText(rect_value, str_value, text_color, value_alignment);
+    drawer.DrawWindowText(rect_value, str_value, effective_text_color, value_alignment, false, false, text_alpha);
 }
 
 void CTaskBarDlg::DrawPluginItem(IDrawCommon& drawer, IPluginItem* item, CRect rect, int label_width, bool vertical)
@@ -408,14 +484,19 @@ void CTaskBarDlg::DrawPluginItem(IDrawCommon& drawer, IPluginItem* item, CRect r
                 rect_value.top = rect_label.bottom;
             }
         }
+        BYTE text_alpha = m_mouse_hovering ? HOVER_TEXT_ALPHA : 255;
+        bool use_d2d = m_supported_render_enums.IsD2D1Enabled() || m_supported_render_enums.IsD2D1WithDCompositionEnabled();
+        COLORREF effective_label_color = use_d2d ? label_text_color : FadeTextColorForGdi(label_text_color, theApp.m_taskbar_data.back_color, text_alpha);
+        COLORREF effective_value_color = use_d2d ? value_text_color : FadeTextColorForGdi(value_text_color, theApp.m_taskbar_data.back_color, text_alpha);
+
         //画标签
         CString lable_text = theApp.m_taskbar_data.disp_str.GetConst(item).c_str();
-        drawer.DrawWindowText(rect_label, lable_text, label_text_color, (vertical ? IDrawCommon::Alignment::CENTER : IDrawCommon::Alignment::LEFT));
+        drawer.DrawWindowText(rect_label, lable_text, effective_label_color, (vertical ? IDrawCommon::Alignment::CENTER : IDrawCommon::Alignment::LEFT), false, false, text_alpha);
         //画数值
         IDrawCommon::Alignment value_alignment{ theApp.m_taskbar_data.value_right_align ? IDrawCommon::Alignment::RIGHT : IDrawCommon::Alignment::LEFT };      //数值的对齐方式
         if (vertical)
             value_alignment = IDrawCommon::Alignment::CENTER;
-        drawer.DrawWindowText(rect_value, item->GetItemValueText(), value_text_color, value_alignment);
+        drawer.DrawWindowText(rect_value, item->GetItemValueText(), effective_value_color, value_alignment, false, false, text_alpha);
     }
 }
 
@@ -1003,7 +1084,8 @@ BOOL CTaskBarDlg::OnInitDialog()
     // 根据任务栏窗口的设置禁用必要的渲染选项，仅透明且支持D2D渲染时才会使用D2D渲染
     DisableRenderFeatureIfNecessary(m_supported_render_enums);
     //设置隐藏任务栏图标
-    ModifyStyleEx(0, WS_EX_TOOLWINDOW);
+    ModifyStyleEx(0, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT);
+    m_mouse_hook = ::SetWindowsHookEx(WH_MOUSE_LL, &CTaskBarDlg::MouseHookProc, AfxGetInstanceHandle(), 0);
 
     m_pDC = GetDC();
 
@@ -1053,6 +1135,7 @@ BOOL CTaskBarDlg::OnInitDialog()
     }
 
     SetTimer(TASKBAR_TIMER, 1000, NULL);
+    SetTimer(TASKBAR_HOVER_TIMER, HOVER_TIMER_INTERVAL, NULL);
 
     return TRUE;  // return TRUE unless you set the focus to a control
                   // 异常: OCX 属性页应返回 FALSE
@@ -1177,13 +1260,6 @@ BOOL CTaskBarDlg::PreTranslateMessage(MSG* pMsg)
     if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_ESCAPE) return TRUE;
     if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_RETURN) return TRUE;
 
-    if (theApp.m_taskbar_data.show_tool_tip && !m_menu_popuped && IsWindow(m_tool_tips.GetSafeHwnd()) && (pMsg->message == WM_LBUTTONDOWN ||
-        pMsg->message == WM_LBUTTONUP ||
-        pMsg->message == WM_MOUSEMOVE))
-    {
-        m_tool_tips.RelayEvent(pMsg);
-    }
-
     if (pMsg->message == WM_KEYDOWN)
     {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x80);
@@ -1203,6 +1279,7 @@ BOOL CTaskBarDlg::PreTranslateMessage(MSG* pMsg)
 void CTaskBarDlg::OnMouseMove(UINT nFlags, CPoint point)
 {
     // TODO: 在此添加消息处理程序代码和/或调用默认值
+    UpdateHoverState();
 
     CDialogEx::OnMouseMove(nFlags, point);
 }
@@ -1257,6 +1334,10 @@ void CTaskBarDlg::OnTimer(UINT_PTR nIDEvent)
         
         //每秒钟重新计算窗口的宽度
         CalculateWindowSize();
+    }
+    else if (nIDEvent == TASKBAR_HOVER_TIMER)
+    {
+        UpdateHoverState();
     }
 
     CDialogEx::OnTimer(nIDEvent);
@@ -1442,6 +1523,40 @@ void CTaskBarDlg::OnClose()
     ::SendMessage(theApp.m_pMainWnd->GetSafeHwnd(), WM_TASKBAR_WND_CLOSED, 0, 0);
 
     CDialogEx::OnClose();
+}
+
+void CTaskBarDlg::UpdateHoverState()
+{
+    if (!IsWindow(GetSafeHwnd()) || !IsWindowVisible())
+        return;
+
+    CPoint point;
+    if (!::GetCursorPos(&point))
+        return;
+
+    CRect window_rect;
+    GetWindowRect(&window_rect);
+    bool hovering = (window_rect.PtInRect(point) != FALSE);
+
+    if (hovering != m_mouse_hovering)
+    {
+        m_mouse_hovering = hovering;
+
+        //悬停时让整窗半透明，露出下方被覆盖的任务栏图标；移开时还原原有透明配置
+        HWND hwnd = GetSafeHwnd();
+        if (hovering)
+        {
+            ::SetLayeredWindowAttributes(hwnd, 0, HOVER_WINDOW_ALPHA, LWA_ALPHA);
+        }
+        else
+        {
+            //重新套用透明色设置（含色键抠像或D2D的alpha），避免残留整窗alpha
+            ::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            ApplyWindowTransparentColor();
+        }
+
+        Invalidate(FALSE);
+    }
 }
 
 void CTaskBarDlg::OnLButtonUp(UINT nFlags, CPoint point)
